@@ -1,0 +1,6 @@
+.env
+*.pem
+*.key
+*.exe
+nexus-server
+nexus-agent

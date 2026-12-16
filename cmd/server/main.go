@@ -1,0 +1,416 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pquerna/otp/totp"
+	"golang.org/x/crypto/argon2"
+)
+
+type Config struct {
+	Port        string
+	DatabaseURL string
+	JWTSecret   string
+	AgentToken  string
+}
+
+func loadConfig() Config {
+	port := os.Getenv("NEXUS_PORT")
+	if port == "" {
+		port = "8080"
+	}
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		log.Fatal("DATABASE_URL is required")
+	}
+	jwtSecret := os.Getenv("JWT_SECRET")
+	if len(jwtSecret) < 24 {
+		log.Fatal("JWT_SECRET must be at least 24 characters")
+	}
+	agentToken := os.Getenv("AGENT_SHARED_TOKEN")
+	if len(agentToken) < 24 {
+		log.Fatal("AGENT_SHARED_TOKEN must be at least 24 characters")
+	}
+	return Config{
+		Port:        port,
+		DatabaseURL: dbURL,
+		JWTSecret:   jwtSecret,
+		AgentToken:  agentToken,
+	}
+}
+
+// هش کردن رمز با Argon2id
+func hashPassword(password string) (string, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	hash := argon2.IDKey([]byte(password), salt, 2, 64*1024, 4, 32)
+	return fmt.Sprintf("%s:%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(hash)), nil
+}
+
+type Server struct {
+	cfg  Config
+	db   *pgxpool.Pool
+	http *http.Client
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeader := r.Header.Get("Authorization")
+		if len(authHeader) < 8 || authHeader[:7] != "Bearer " {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		tokenStr := authHeader[7:]
+		token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+				return nil, errors.New("unexpected signing method")
+			}
+			return []byte(s.cfg.JWTSecret), nil
+		})
+		if err != nil || !token.Valid {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid token"})
+			return
+		}
+		claims, ok := token.Claims.(jwt.MapClaims)
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid claims"})
+			return
+		}
+		ctx := context.WithValue(r.Context(), "role", claims["role"])
+		ctx = context.WithValue(ctx, "sub", claims["sub"])
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		TOTPCode string `json:"totp_code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Username == "" || req.Password == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+
+	var id, roleCode, passwordHash string
+	var totpSecret *string
+	var totpEnabled bool
+	err := s.db.QueryRow(r.Context(), `
+		SELECT a.id, r.code, a.password_hash, a.totp_secret_enc, a.totp_enabled
+		FROM admins a JOIN roles r ON a.role_id = r.id
+		WHERE a.username = $1 AND a.status = 'active'
+	`, req.Username).Scan(&id, &roleCode, &passwordHash, &totpSecret, &totpEnabled)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
+		return
+	}
+
+	// بررسی هش Argon2id
+	parts := splitHash(passwordHash)
+	if len(parts) != 2 {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "corrupt hash"})
+		return
+	}
+	salt, err1 := base64.RawStdEncoding.DecodeString(parts[0])
+	expectedHash, err2 := base64.RawStdEncoding.DecodeString(parts[1])
+	if err1 != nil || err2 != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "decode error"})
+		return
+	}
+	actualHash := argon2.IDKey([]byte(req.Password), salt, 2, 64*1024, 4, uint32(len(expectedHash)))
+	if !constantTimeEqual(actualHash, expectedHash) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
+		return
+	}
+
+	if totpEnabled && totpSecret != nil && *totpSecret != "" {
+		if !totp.Validate(req.TOTPCode, *totpSecret) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid totp code"})
+			return
+		}
+	}
+
+	jwtToken := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":  id,
+		"role": roleCode,
+		"exp":  time.Now().Add(12 * time.Hour).Unix(),
+	})
+	signed, err := jwtToken.SignedString([]byte(s.cfg.JWTSecret))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "token error"})
+		return
+	}
+
+	_, _ = s.db.Exec(r.Context(), `UPDATE admins SET last_login_at = NOW() WHERE id = $1`, id)
+	writeJSON(w, http.StatusOK, map[string]any{"token": signed, "role": roleCode})
+}
+
+func splitHash(h string) []string {
+	for i := 0; i < len(h); i++ {
+		if h[i] == ':' {
+			return []string{h[:i], h[i+1:]}
+		}
+	}
+	return nil
+}
+
+func constantTimeEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	var diff byte
+	for i := range a {
+		diff |= a[i] ^ b[i]
+	}
+	return diff == 0
+}
+
+// ثبت تراکنش مالی تغییرناپذیر با قفل ردیفی کیف پول
+func (s *Server) applyWalletEntry(ctx context.Context, walletID uuid.UUID, entryType string, amount float64, idempotencyKey, refType, refID, desc string) error {
+	if amount <= 0 {
+		return errors.New("amount must be positive")
+	}
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var existingID string
+	err = tx.QueryRow(ctx, `SELECT id FROM transactions WHERE idempotency_key = $1`, idempotencyKey).Scan(&existingID)
+	if err == nil {
+		return tx.Commit(ctx) // قبلاً ثبت شده؛ idempotent
+	}
+
+	var balanceBefore float64
+	err = tx.QueryRow(ctx, `SELECT cached_balance FROM wallets WHERE id = $1 FOR UPDATE`, walletID).Scan(&balanceBefore)
+	if err != nil {
+		return err
+	}
+
+	var balanceAfter float64
+	if entryType == "credit" {
+		balanceAfter = balanceBefore + amount
+	} else if entryType == "debit" {
+		if balanceBefore < amount {
+			return errors.New("insufficient wallet balance")
+		}
+		balanceAfter = balanceBefore - amount
+	} else {
+		return errors.New("invalid entry type")
+	}
+
+	txID := uuid.New()
+	trackingCode := fmt.Sprintf("NX-%d-%s", time.Now().Unix(), txID.String()[:8])
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO transactions (id, tracking_code, idempotency_key, status)
+		VALUES ($1, $2, $3, 'completed')
+	`, txID, trackingCode, idempotencyKey); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO wallet_entries (wallet_id, transaction_id, entry_type, amount, balance_before, balance_after, reference_type, reference_id, description)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, walletID, txID, entryType, amount, balanceBefore, balanceAfter, refType, refID, desc); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE wallets SET cached_balance = $1, updated_at = NOW() WHERE id = $2
+	`, balanceAfter, walletID); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (s *Server) handleCreateUserAndSub(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username     string  `json:"username"`
+		Password     string  `json:"password"`
+		DurationDays int     `json:"duration_days"`
+		TrafficGB    float64 `json:"traffic_gb"`
+		SpeedKbps    int64   `json:"speed_kbps"`
+		MaxDevices   int     `json:"max_devices"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Username == "" || req.Password == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and password required"})
+		return
+	}
+	if req.DurationDays <= 0 {
+		req.DurationDays = 30
+	}
+	if req.MaxDevices <= 0 {
+		req.MaxDevices = 2
+	}
+
+	pwHash, err := hashPassword(req.Password)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hash failed"})
+		return
+	}
+
+	var trafficLimit *int64
+	if req.TrafficGB > 0 {
+		val := int64(req.TrafficGB * 1024 * 1024 * 1024)
+		trafficLimit = &val
+	}
+
+	userID := uuid.New()
+	subID := uuid.New()
+	clientUUID := uuid.New()
+	subToken := uuid.New().String() + uuid.New().String()[:12]
+	expiresAt := time.Now().AddDate(0, 0, req.DurationDays)
+
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db tx error"})
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+
+	if _, err := tx.Exec(r.Context(), `
+		INSERT INTO users (id, username, password_hash, status) VALUES ($1, $2, $3, 'active')
+	`, userID, req.Username, pwHash); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "username already exists or db error"})
+		return
+	}
+
+	if _, err := tx.Exec(r.Context(), `
+		INSERT INTO subscriptions (id, user_id, sub_token, client_uuid, client_password, expires_at, traffic_limit_bytes, speed_limit_kbps, max_devices, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active')
+	`, subID, userID, subToken, clientUUID, req.Password, expiresAt, trafficLimit, req.SpeedKbps, req.MaxDevices); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "subscription create failed"})
+		return
+	}
+
+	if err := tx.Commit(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "commit failed"})
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"user_id":         userID,
+		"subscription_id": subID,
+		"sub_token":       subToken,
+		"client_uuid":     clientUUID,
+		"expires_at":      expiresAt,
+	})
+}
+
+func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
+	token := chi.URLParam(r, "token")
+	var username, status string
+	var clientUUID uuid.UUID
+	var clientPass string
+	var usedBytes int64
+	var limitBytes *int64
+	var expiresAt time.Time
+
+	err := s.db.QueryRow(r.Context(), `
+		SELECT u.username, s.status, s.client_uuid, s.client_password, s.traffic_used_bytes, s.traffic_limit_bytes, s.expires_at
+		FROM subscriptions s JOIN users u ON s.user_id = u.id
+		WHERE s.sub_token = $1
+	`, token).Scan(&username, &status, &clientUUID, &clientPass, &usedBytes, &limitBytes, &expiresAt)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "subscription not found"})
+		return
+	}
+
+	limitVal := int64(0)
+	if limitBytes != nil {
+		limitVal = *limitBytes
+	}
+	w.Header().Set("Subscription-Userinfo", fmt.Sprintf("upload=0; download=%d; total=%d; expire=%d", usedBytes, limitVal, expiresAt.Unix()))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+
+	// خروجی ساختاری قابل مصرف برای کلاینت‌ها
+	out := map[string]any{
+		"profile":    "NEXUS VPN",
+		"user":       username,
+		"status":     status,
+		"uuid":       clientUUID,
+		"password":   clientPass,
+		"used_bytes": usedBytes,
+		"expires_at": expiresAt,
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func main() {
+	cfg := loadConfig()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		log.Fatalf("db connect failed: %v", err)
+	}
+	defer pool.Close()
+
+	srv := &Server{
+		cfg:  cfg,
+		db:   pool,
+		http: &http.Client{Timeout: 8 * time.Second},
+	}
+
+	r := chi.NewRouter()
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.Timeout(15 * time.Second))
+
+	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	r.Post("/api/v1/auth/login", srv.handleLogin)
+	r.Get("/sub/{token}", srv.handleSubscription)
+
+	r.Group(func(pr chi.Router) {
+		pr.Use(srv.authMiddleware)
+		pr.Post("/api/v1/users", srv.handleCreateUserAndSub)
+	})
+
+	httpSrv := &http.Server{
+		Addr:    ":" + cfg.Port,
+		Handler: r,
+	}
+
+	go func() {
+		log.Printf("NEXUS backend listening on :%s", cfg.Port)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutdownCtx)
+}
