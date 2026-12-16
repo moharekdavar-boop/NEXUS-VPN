@@ -18,11 +18,11 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/argon2"
 
+	"nexus-vpn/internal/billing"
 	"nexus-vpn/internal/nodes"
 	"nexus-vpn/internal/protocols"
 )
@@ -69,10 +69,11 @@ func hashPassword(password string) (string, error) {
 }
 
 type Server struct {
-	cfg     Config
-	db      *pgxpool.Pool
-	http    *http.Client
-	nodeMgr *nodes.Manager
+	cfg        Config
+	db         *pgxpool.Pool
+	http       *http.Client
+	nodeMgr    *nodes.Manager
+	billingSvc *billing.Service
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -191,65 +192,6 @@ func constantTimeEqual(a, b []byte) bool {
 		diff |= a[i] ^ b[i]
 	}
 	return diff == 0
-}
-
-func (s *Server) applyWalletEntry(ctx context.Context, walletID uuid.UUID, entryType string, amount float64, idempotencyKey, refType, refID, desc string) error {
-	if amount <= 0 {
-		return errors.New("amount must be positive")
-	}
-	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var existingID string
-	err = tx.QueryRow(ctx, `SELECT id FROM transactions WHERE idempotency_key = $1`, idempotencyKey).Scan(&existingID)
-	if err == nil {
-		return tx.Commit(ctx)
-	}
-
-	var balanceBefore float64
-	err = tx.QueryRow(ctx, `SELECT cached_balance FROM wallets WHERE id = $1 FOR UPDATE`, walletID).Scan(&balanceBefore)
-	if err != nil {
-		return err
-	}
-
-	var balanceAfter float64
-	if entryType == "credit" {
-		balanceAfter = balanceBefore + amount
-	} else if entryType == "debit" {
-		if balanceBefore < amount {
-			return errors.New("insufficient wallet balance")
-		}
-		balanceAfter = balanceBefore - amount
-	} else {
-		return errors.New("invalid entry type")
-	}
-
-	txID := uuid.New()
-	trackingCode := fmt.Sprintf("NX-%d-%s", time.Now().Unix(), txID.String()[:8])
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO transactions (id, tracking_code, idempotency_key, status)
-		VALUES ($1, $2, $3, 'completed')
-	`, txID, trackingCode, idempotencyKey); err != nil {
-		return err
-	}
-
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO wallet_entries (wallet_id, transaction_id, entry_type, amount, balance_before, balance_after, reference_type, reference_id, description)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, walletID, txID, entryType, amount, balanceBefore, balanceAfter, refType, refID, desc); err != nil {
-		return err
-	}
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE wallets SET cached_balance = $1, updated_at = NOW() WHERE id = $2
-	`, balanceAfter, walletID); err != nil {
-		return err
-	}
-
-	return tx.Commit(ctx)
 }
 
 func (s *Server) handleCreateUserAndSub(w http.ResponseWriter, r *http.Request) {
@@ -413,6 +355,93 @@ func (s *Server) handleSyncNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "synced"})
 }
 
+func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
+	list, err := s.billingSvc.ListPlans(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list plans"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plans": list})
+}
+
+func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
+	var p billing.Plan
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid plan payload"})
+		return
+	}
+	created, err := s.billingSvc.CreatePlan(r.Context(), p)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleCreateReseller(w http.ResponseWriter, r *http.Request) {
+	var res billing.Reseller
+	if err := json.NewDecoder(r.Body).Decode(&res); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid reseller payload"})
+		return
+	}
+	created, err := s.billingSvc.CreateReseller(r.Context(), res)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleWalletAdjust(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		OwnerType      string  `json:"owner_type"`
+		OwnerID        string  `json:"owner_id"`
+		Currency       string  `json:"currency"`
+		EntryType      string  `json:"entry_type"`
+		Amount         float64 `json:"amount"`
+		IdempotencyKey string  `json:"idempotency_key"`
+		Description    string  `json:"description"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid wallet request"})
+		return
+	}
+	oid, err := uuid.Parse(req.OwnerID)
+	if err != nil || req.IdempotencyKey == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid owner_id and idempotency_key required"})
+		return
+	}
+	walletID, err := s.billingSvc.EnsureWallet(r.Context(), req.OwnerType, oid, req.Currency)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "wallet init failed"})
+		return
+	}
+	newBal, err := s.billingSvc.ApplyWalletEntry(r.Context(), walletID, req.EntryType, req.Amount, req.IdempotencyKey, "manual_api", oid.String(), req.Description)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"balance": newBal})
+}
+
+func (s *Server) handleWalletBalance(w http.ResponseWriter, r *http.Request) {
+	ownerType := r.URL.Query().Get("owner_type")
+	ownerIDStr := r.URL.Query().Get("owner_id")
+	currency := r.URL.Query().Get("currency")
+
+	oid, err := uuid.Parse(ownerIDStr)
+	if err != nil || ownerType == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner_type and valid owner_id required"})
+		return
+	}
+	bal, err := s.billingSvc.GetBalance(r.Context(), ownerType, oid, currency)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read balance"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"balance": bal, "currency": currency})
+}
+
 func main() {
 	cfg := loadConfig()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -427,11 +456,14 @@ func main() {
 	nodeMgr := nodes.NewManager(pool, cfg.AgentToken)
 	go nodeMgr.RunExpirationWorker(ctx, time.Minute)
 
+	billingSvc := billing.NewService(pool)
+
 	srv := &Server{
-		cfg:     cfg,
-		db:      pool,
-		http:    &http.Client{Timeout: 8 * time.Second},
-		nodeMgr: nodeMgr,
+		cfg:        cfg,
+		db:         pool,
+		http:       &http.Client{Timeout: 8 * time.Second},
+		nodeMgr:    nodeMgr,
+		billingSvc: billingSvc,
 	}
 
 	r := chi.NewRouter()
@@ -451,6 +483,12 @@ func main() {
 		pr.Get("/api/v1/nodes", srv.handleListNodes)
 		pr.Post("/api/v1/nodes", srv.handleCreateNode)
 		pr.Post("/api/v1/nodes/{id}/sync", srv.handleSyncNode)
+
+		pr.Get("/api/v1/plans", srv.handleListPlans)
+		pr.Post("/api/v1/plans", srv.handleCreatePlan)
+		pr.Post("/api/v1/resellers", srv.handleCreateReseller)
+		pr.Post("/api/v1/wallets/adjust", srv.handleWalletAdjust)
+		pr.Get("/api/v1/wallets/balance", srv.handleWalletBalance)
 	})
 
 	httpSrv := &http.Server{
