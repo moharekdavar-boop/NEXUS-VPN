@@ -22,6 +22,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/argon2"
+
+	"nexus-vpn/internal/nodes"
+	"nexus-vpn/internal/protocols"
 )
 
 type Config struct {
@@ -56,7 +59,6 @@ func loadConfig() Config {
 	}
 }
 
-// هش کردن رمز با Argon2id
 func hashPassword(password string) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
@@ -67,9 +69,10 @@ func hashPassword(password string) (string, error) {
 }
 
 type Server struct {
-	cfg  Config
-	db   *pgxpool.Pool
-	http *http.Client
+	cfg     Config
+	db      *pgxpool.Pool
+	http    *http.Client
+	nodeMgr *nodes.Manager
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -131,7 +134,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// بررسی هش Argon2id
 	parts := splitHash(passwordHash)
 	if len(parts) != 2 {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "corrupt hash"})
@@ -191,7 +193,6 @@ func constantTimeEqual(a, b []byte) bool {
 	return diff == 0
 }
 
-// ثبت تراکنش مالی تغییرناپذیر با قفل ردیفی کیف پول
 func (s *Server) applyWalletEntry(ctx context.Context, walletID uuid.UUID, entryType string, amount float64, idempotencyKey, refType, refID, desc string) error {
 	if amount <= 0 {
 		return errors.New("amount must be positive")
@@ -205,7 +206,7 @@ func (s *Server) applyWalletEntry(ctx context.Context, walletID uuid.UUID, entry
 	var existingID string
 	err = tx.QueryRow(ctx, `SELECT id FROM transactions WHERE idempotency_key = $1`, idempotencyKey).Scan(&existingID)
 	if err == nil {
-		return tx.Commit(ctx) // قبلاً ثبت شده؛ idempotent
+		return tx.Commit(ctx)
 	}
 
 	var balanceBefore float64
@@ -351,7 +352,6 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Subscription-Userinfo", fmt.Sprintf("upload=0; download=%d; total=%d; expire=%d", usedBytes, limitVal, expiresAt.Unix()))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 
-	// خروجی ساختاری قابل مصرف برای کلاینت‌ها
 	out := map[string]any{
 		"profile":    "NEXUS VPN",
 		"user":       username,
@@ -362,6 +362,55 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		"expires_at": expiresAt,
 	}
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	list, err := s.nodeMgr.ListNodes(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list nodes"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": list})
+}
+
+func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name     string `json:"name"`
+		Host     string `json:"host"`
+		AgentURL string `json:"agent_url"`
+		Region   string `json:"region"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" || req.AgentURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and agent_url are required"})
+		return
+	}
+	n, err := s.nodeMgr.CreateNode(r.Context(), req.Name, req.Host, req.AgentURL, req.Region)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create node"})
+		return
+	}
+	writeJSON(w, http.StatusCreated, n)
+}
+
+func (s *Server) handleSyncNode(w http.ResponseWriter, r *http.Request) {
+	nodeID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid node id"})
+		return
+	}
+	var req struct {
+		Engine         protocols.EngineType `json:"engine"`
+		RestartService bool                 `json:"restart_service"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Engine == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "engine is required"})
+		return
+	}
+	if err := s.nodeMgr.SyncNodeEngine(r.Context(), nodeID, req.Engine, req.RestartService); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "synced"})
 }
 
 func main() {
@@ -375,10 +424,14 @@ func main() {
 	}
 	defer pool.Close()
 
+	nodeMgr := nodes.NewManager(pool, cfg.AgentToken)
+	go nodeMgr.RunExpirationWorker(ctx, time.Minute)
+
 	srv := &Server{
-		cfg:  cfg,
-		db:   pool,
-		http: &http.Client{Timeout: 8 * time.Second},
+		cfg:     cfg,
+		db:      pool,
+		http:    &http.Client{Timeout: 8 * time.Second},
+		nodeMgr: nodeMgr,
 	}
 
 	r := chi.NewRouter()
@@ -395,6 +448,9 @@ func main() {
 	r.Group(func(pr chi.Router) {
 		pr.Use(srv.authMiddleware)
 		pr.Post("/api/v1/users", srv.handleCreateUserAndSub)
+		pr.Get("/api/v1/nodes", srv.handleListNodes)
+		pr.Post("/api/v1/nodes", srv.handleCreateNode)
+		pr.Post("/api/v1/nodes/{id}/sync", srv.handleSyncNode)
 	})
 
 	httpSrv := &http.Server{
