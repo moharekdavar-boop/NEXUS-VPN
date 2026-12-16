@@ -22,6 +22,23 @@ services:
     volumes:
       - redisdata:/data
 
+  nexus-server:
+    build: .
+    command: ["/usr/local/bin/nexus-server"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      NEXUS_PORT: "8080"
+      DATABASE_URL: "postgres://nexus:${DB_PASSWORD}@postgres:5432/nexus_vpn?sslmode=disable"
+      JWT_SECRET: "${JWT_SECRET}"
+      AGENT_SHARED_TOKEN: "${AGENT_SHARED_TOKEN}"
+    ports:
+      - "127.0.0.1:8080:8080"
+
   nexus-bot:
     build: .
     command: ["/usr/local/bin/nexus-bot"]
@@ -30,8 +47,8 @@ services:
       nexus-server:
         condition: service_started
     environment:
-      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN}"
-      TELEGRAM_ADMIN_ID: "${TELEGRAM_ADMIN_ID}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_ADMIN_ID: "${TELEGRAM_ADMIN_ID:-0}"
       NEXUS_API_BASE: "http://nexus-server:8080"
 
   nexus-web:
@@ -60,23 +77,6 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-
-  nexus-server:
-    build: .
-    command: ["/usr/local/bin/nexus-server"]
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_started
-    environment:
-      NEXUS_PORT: "8080"
-      DATABASE_URL: "postgres://nexus:${DB_PASSWORD}@postgres:5432/nexus_vpn?sslmode=disable"
-      JWT_SECRET: "${JWT_SECRET}"
-      AGENT_SHARED_TOKEN: "${AGENT_SHARED_TOKEN}"
-    ports:
-      - "127.0.0.1:8080:8080"
 
 volumes:
   pgdata:
