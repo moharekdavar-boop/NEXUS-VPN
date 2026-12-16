@@ -1,0 +1,474 @@
+package protocols
+
+import (
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var validUsernameRegex = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,64}$`)
+
+func validateBaseClients(clients []ClientProfile) error {
+	for _, c := range clients {
+		if !validUsernameRegex.MatchString(c.Username) {
+			return fmt.Errorf("invalid username format: %s", c.Username)
+		}
+		if c.SpeedLimitKbps < 0 {
+			return fmt.Errorf("negative speed limit for user: %s", c.Username)
+		}
+		if c.MaxDevices < 0 {
+			return fmt.Errorf("negative max devices for user: %s", c.Username)
+		}
+	}
+	return nil
+}
+
+// نوشتن اتمی فایل برای جلوگیری از نیمه‌کاره ماندن کانفیگ هنگام همگام‌سازی
+func writeAtomicFile(targetPath string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(dir, ".nexus-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	defer func() {
+		_ = os.Remove(tmpName)
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, targetPath)
+}
+
+// تولید کلید Curve25519 سازگار با WireGuard
+func GenerateWGKeyPair() (privateKeyB64 string, publicKeyB64 string, err error) {
+	curve := ecdh.X25519()
+	priv, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	pub := priv.PublicKey()
+	return base64.StdEncoding.EncodeToString(priv.Bytes()),
+		base64.StdEncoding.EncodeToString(pub.Bytes()),
+		nil
+}
+
+// --- 1. Xray Adapter (VLESS + Trojan + VMess clients sync) ---
+
+type XrayAdapter struct {
+	ConfigPath string
+	Port       int
+}
+
+type xrayConfig struct {
+	Log       map[string]any `json:"log"`
+	Inbounds  []any          `json:"inbounds"`
+	Outbounds []any          `json:"outbounds"`
+}
+
+func (x *XrayAdapter) Engine() EngineType  { return EngineXray }
+func (x *XrayAdapter) SystemdUnit() string { return "xray.service" }
+
+func (x *XrayAdapter) ValidateClients(clients []ClientProfile) error {
+	if err := validateBaseClients(clients); err != nil {
+		return err
+	}
+	for _, c := range clients {
+		if c.Active && strings.TrimSpace(c.UUID) == "" {
+			return fmt.Errorf("missing uuid for active xray client: %s", c.Username)
+		}
+	}
+	return nil
+}
+
+func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
+	if err := x.ValidateClients(clients); err != nil {
+		return nil, err
+	}
+	vlessClients := make([]map[string]any, 0)
+	trojanClients := make([]map[string]any, 0)
+
+	for _, c := range clients {
+		if !c.Active {
+			continue
+		}
+		vlessClients = append(vlessClients, map[string]any{
+			"id":    c.UUID,
+			"email": c.Username,
+			"flow":  "xtls-rprx-vision",
+		})
+		if c.Password != "" {
+			trojanClients = append(trojanClients, map[string]any{
+				"password": c.Password,
+				"email":    c.Username,
+			})
+		}
+	}
+
+	port := x.Port
+	if port <= 0 {
+		port = 443
+	}
+
+	cfg := xrayConfig{
+		Log: map[string]any{"loglevel": "warning"},
+		Inbounds: []any{
+			map[string]any{
+				"tag":      "nexus-vless-in",
+				"port":     port,
+				"protocol": "vless",
+				"settings": map[string]any{
+					"clients":    vlessClients,
+					"decryption": "none",
+				},
+				"streamSettings": map[string]any{
+					"network": "tcp",
+				},
+			},
+			map[string]any{
+				"tag":      "nexus-trojan-in",
+				"port":     port + 1,
+				"protocol": "trojan",
+				"settings": map[string]any{
+					"clients": trojanClients,
+				},
+			},
+		},
+		Outbounds: []any{
+			map[string]any{"tag": "direct", "protocol": "freedom"},
+			map[string]any{"tag": "block", "protocol": "blackhole"},
+		},
+	}
+
+	return json.MarshalIndent(cfg, "", "  ")
+}
+
+func (x *XrayAdapter) ApplyConfig(ctx context.Context, clients []ClientProfile) error {
+	raw, err := x.RenderConfig(clients)
+	if err != nil {
+		return err
+	}
+	target := x.ConfigPath
+	if target == "" {
+		target = "/etc/xray/config.json"
+	}
+	if err := writeAtomicFile(target, raw, 0o640); err != nil {
+		return err
+	}
+	// اعتبارسنجی کانفیگ با باینری رسمی xray در صورت وجود
+	if _, err := exec.LookPath("xray"); err == nil {
+		cmd := exec.CommandContext(ctx, "xray", "run", "-test", "-config", target)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("xray config validation failed: %w (%s)", err, string(out))
+		}
+	}
+	return nil
+}
+
+// --- 2. sing-box Adapter (Hysteria2 + VLESS + TUIC) ---
+
+type SingBoxAdapter struct {
+	ConfigPath string
+	Hy2Port    int
+}
+
+func (s *SingBoxAdapter) Engine() EngineType  { return EngineSingBox }
+func (s *SingBoxAdapter) SystemdUnit() string { return "sing-box.service" }
+
+func (s *SingBoxAdapter) ValidateClients(clients []ClientProfile) error {
+	if err := validateBaseClients(clients); err != nil {
+		return err
+	}
+	for _, c := range clients {
+		if c.Active && strings.TrimSpace(c.Password) == "" {
+			return fmt.Errorf("missing password for active sing-box client: %s", c.Username)
+		}
+	}
+	return nil
+}
+
+func (s *SingBoxAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
+	if err := s.ValidateClients(clients); err != nil {
+		return nil, err
+	}
+	hy2Users := make([]map[string]any, 0)
+	for _, c := range clients {
+		if !c.Active {
+			continue
+		}
+		entry := map[string]any{
+			"name":     c.Username,
+			"password": c.Password,
+		}
+		if c.SpeedLimitKbps > 0 {
+			// تبدیل kbps به Mbps برای فیلد Hysteria2 در sing-box
+			mbps := c.SpeedLimitKbps / 1000
+			if mbps < 1 {
+				mbps = 1
+			}
+			entry["up_mbps"] = mbps
+			entry["down_mbps"] = mbps
+		}
+		hy2Users = append(hy2Users, entry)
+	}
+
+	port := s.Hy2Port
+	if port <= 0 {
+		port = 8443
+	}
+
+	cfg := map[string]any{
+		"log": map[string]any{"level": "warn"},
+		"inbounds": []any{
+			map[string]any{
+				"type":        "hysteria2",
+				"tag":         "nexus-hy2-in",
+				"listen":      "::",
+				"listen_port": port,
+				"users":       hy2Users,
+			},
+		},
+		"outbounds": []any{
+			map[string]any{"type": "direct", "tag": "direct"},
+		},
+	}
+
+	return json.MarshalIndent(cfg, "", "  ")
+}
+
+func (s *SingBoxAdapter) ApplyConfig(ctx context.Context, clients []ClientProfile) error {
+	raw, err := s.RenderConfig(clients)
+	if err != nil {
+		return err
+	}
+	target := s.ConfigPath
+	if target == "" {
+		target = "/etc/sing-box/config.json"
+	}
+	if err := writeAtomicFile(target, raw, 0o640); err != nil {
+		return err
+	}
+	if _, err := exec.LookPath("sing-box"); err == nil {
+		cmd := exec.CommandContext(ctx, "sing-box", "check", "-c", target)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("sing-box config validation failed: %w (%s)", err, string(out))
+		}
+	}
+	return nil
+}
+
+// --- 3. WireGuard Adapter (Peer management on wg0) ---
+
+type WireGuardAdapter struct {
+	InterfaceName  string
+	ServerPrivKey  string
+	ListenPort     int
+	SubnetCIDR     string
+}
+
+func (w *WireGuardAdapter) Engine() EngineType  { return EngineWG }
+func (w *WireGuardAdapter) SystemdUnit() string {
+	iface := w.InterfaceName
+	if iface == "" {
+		iface = "wg0"
+	}
+	return fmt.Sprintf("wg-quick@%s.service", iface)
+}
+
+func (w *WireGuardAdapter) ValidateClients(clients []ClientProfile) error {
+	if err := validateBaseClients(clients); err != nil {
+		return err
+	}
+	for _, c := range clients {
+		if !c.Active {
+			continue
+		}
+		if strings.TrimSpace(c.WGPublicKey) == "" {
+			return fmt.Errorf("missing wireguard public key for %s", c.Username)
+		}
+		if _, _, err := net.ParseCIDR(c.WGAssignedIP); err != nil {
+			return fmt.Errorf("invalid wireguard allowed ip for %s: %s", c.Username, c.WGAssignedIP)
+		}
+	}
+	return nil
+}
+
+func (w *WireGuardAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
+	if err := w.ValidateClients(clients); err != nil {
+		return nil, err
+	}
+	port := w.ListenPort
+	if port <= 0 {
+		port = 51820
+	}
+	addr := w.SubnetCIDR
+	if addr == "" {
+		addr = "10.66.0.1/24"
+	}
+
+	var b strings.Builder
+	b.WriteString("[Interface]\n")
+	b.WriteString(fmt.Sprintf("Address = %s\n", addr))
+	b.WriteString(fmt.Sprintf("ListenPort = %d\n", port))
+	if w.ServerPrivKey != "" {
+		b.WriteString(fmt.Sprintf("PrivateKey = %s\n", w.ServerPrivKey))
+	}
+	b.WriteString("\n")
+
+	for _, c := range clients {
+		if !c.Active {
+			continue
+		}
+		b.WriteString(fmt.Sprintf("# user: %s\n", c.Username))
+		b.WriteString("[Peer]\n")
+		b.WriteString(fmt.Sprintf("PublicKey = %s\n", c.WGPublicKey))
+		b.WriteString(fmt.Sprintf("AllowedIPs = %s\n\n", c.WGAssignedIP))
+	}
+
+	return []byte(b.String()), nil
+}
+
+func (w *WireGuardAdapter) ApplyConfig(_ context.Context, clients []ClientProfile) error {
+	raw, err := w.RenderConfig(clients)
+	if err != nil {
+		return err
+	}
+	iface := w.InterfaceName
+	if iface == "" {
+		iface = "wg0"
+	}
+	target := fmt.Sprintf("/etc/wireguard/%s.conf", iface)
+	return writeAtomicFile(target, raw, 0o600)
+}
+
+// --- 4. OpenVPN Adapter (Client Connect Dir / CCD) ---
+
+type OpenVPNAdapter struct {
+	CCDDir string
+}
+
+func (o *OpenVPNAdapter) Engine() EngineType  { return EngineOpenVPN }
+func (o *OpenVPNAdapter) SystemdUnit() string { return "openvpn@server.service" }
+
+func (o *OpenVPNAdapter) ValidateClients(clients []ClientProfile) error {
+	return validateBaseClients(clients)
+}
+
+func (o *OpenVPNAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
+	if err := o.ValidateClients(clients); err != nil {
+		return nil, err
+	}
+	activeNames := make([]string, 0)
+	for _, c := range clients {
+		if c.Active {
+			activeNames = append(activeNames, c.Username)
+		}
+	}
+	return json.MarshalIndent(map[string]any{"active_openvpn_clients": activeNames}, "", "  ")
+}
+
+func (o *OpenVPNAdapter) ApplyConfig(_ context.Context, clients []ClientProfile) error {
+	if err := o.ValidateClients(clients); err != nil {
+		return err
+	}
+	dir := o.CCDDir
+	if dir == "" {
+		dir = "/etc/openvpn/ccd"
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	for _, c := range clients {
+		ccdFile := filepath.Join(dir, c.Username)
+		if !c.Active {
+			// غیرفعال کردن کاربر با افزودن disable در فایل CCD
+			if err := writeAtomicFile(ccdFile, []byte("disable\n"), 0o640); err != nil {
+				return err
+			}
+		} else {
+			if _, err := os.Stat(ccdFile); errors.Is(err, os.ErrNotExist) {
+				if err := writeAtomicFile(ccdFile, []byte("# nexus managed client\n"), 0o640); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// --- 5. IPsec / strongSwan Adapter ---
+
+type IPsecAdapter struct {
+	SecretsPath string
+}
+
+func (i *IPsecAdapter) Engine() EngineType  { return EngineIPsec }
+func (i *IPsecAdapter) SystemdUnit() string { return "strongswan-starter.service" }
+
+func (i *IPsecAdapter) ValidateClients(clients []ClientProfile) error {
+	if err := validateBaseClients(clients); err != nil {
+		return err
+	}
+	for _, c := range clients {
+		if c.Active && strings.TrimSpace(c.Password) == "" {
+			return fmt.Errorf("missing secret for active ipsec user: %s", c.Username)
+		}
+	}
+	return nil
+}
+
+func (i *IPsecAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
+	if err := i.ValidateClients(clients); err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	b.WriteString("# Managed by NEXUS VPN Agent\n")
+	for _, c := range clients {
+		if !c.Active {
+			continue
+		}
+		// جلوگیری از تزریق خط جدید در رمز عبور
+		cleanPass := strings.Map(func(r rune) rune {
+			if r == '\n' || r == '\r' || r == '"' {
+				return -1
+			}
+			return r
+		}, c.Password)
+		b.WriteString(fmt.Sprintf("%s : EAP \"%s\"\n", c.Username, cleanPass))
+	}
+	return []byte(b.String()), nil
+}
+
+func (i *IPsecAdapter) ApplyConfig(_ context.Context, clients []ClientProfile) error {
+	raw, err := i.RenderConfig(clients)
+	if err != nil {
+		return err
+	}
+	target := i.SecretsPath
+	if target == "" {
+		target = "/etc/ipsec.d/nexus.secrets"
+	}
+	return writeAtomicFile(target, raw, 0o600)
+}

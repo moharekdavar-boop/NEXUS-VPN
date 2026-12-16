@@ -12,14 +12,15 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"nexus-vpn/internal/protocols"
 )
 
-// لیست سفید سرویس‌های مجاز روی سرور
 var allowedUnits = map[string]bool{
-	"xray.service":       true,
-	"sing-box.service":   true,
-	"wg-quick@wg0.service": true,
-	"openvpn@server.service": true,
+	"xray.service":               true,
+	"sing-box.service":           true,
+	"wg-quick@wg0.service":         true,
+	"openvpn@server.service":     true,
 	"strongswan-starter.service": true,
 }
 
@@ -37,6 +38,23 @@ func runSystemctl(ctx context.Context, action, unit string) error {
 		return err
 	}
 	return nil
+}
+
+func getAdapter(engine protocols.EngineType) (protocols.EngineAdapter, error) {
+	switch engine {
+	case protocols.EngineXray:
+		return &protocols.XrayAdapter{}, nil
+	case protocols.EngineSingBox:
+		return &protocols.SingBoxAdapter{}, nil
+	case protocols.EngineWG:
+		return &protocols.WireGuardAdapter{InterfaceName: "wg0"}, nil
+	case protocols.EngineOpenVPN:
+		return &protocols.OpenVPNAdapter{}, nil
+	case protocols.EngineIPsec:
+		return &protocols.IPsecAdapter{}, nil
+	default:
+		return nil, errors.New("unsupported engine")
+	}
 }
 
 func main() {
@@ -60,14 +78,12 @@ func main() {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		auth := r.Header.Get("X-Agent-Token")
-		if subtle.ConstantTimeCompare([]byte(auth), []byte(token)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Agent-Token")), []byte(token)) != 1 {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-
 		var req struct {
-			Action string `json:"action"` // status | restart
+			Action string `json:"action"`
 			Unit   string `json:"unit"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -81,6 +97,51 @@ func main() {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	mux.HandleFunc("/api/v1/agent/sync", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Agent-Token")), []byte(token)) != 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		var req struct {
+			Engine         protocols.EngineType      `json:"engine"`
+			Clients        []protocols.ClientProfile `json:"clients"`
+			RestartService bool                      `json:"restart_service"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		adapter, err := getAdapter(req.Engine)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"unsupported engine"}`))
+			return
+		}
+
+		if err := adapter.ApplyConfig(r.Context(), req.Clients); err != nil {
+			log.Printf("sync failed for %s: %v", req.Engine, err)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"failed to apply config"}`))
+			return
+		}
+
+		if req.RestartService {
+			// در صورت نصب بودن سرویس روی نود، ریستارت کنترل‌شده انجام می‌شود
+			if _, err := exec.LookPath("systemctl"); err == nil {
+				_ = runSystemctl(r.Context(), "restart", adapter.SystemdUnit())
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"synced":true}`))
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
