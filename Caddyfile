@@ -1,0 +1,19 @@
+{$PANEL_DOMAIN} {
+	encode gzip zstd
+
+	handle /api/* {
+		reverse_proxy nexus-server:8080
+	}
+
+	handle /sub/* {
+		reverse_proxy nexus-server:8080
+	}
+
+	handle /healthz {
+		reverse_proxy nexus-server:8080
+	}
+
+	handle {
+		reverse_proxy nexus-web:80
+	}
+}

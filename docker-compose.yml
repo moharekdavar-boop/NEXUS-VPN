@@ -34,6 +34,33 @@ services:
       TELEGRAM_ADMIN_ID: "${TELEGRAM_ADMIN_ID}"
       NEXUS_API_BASE: "http://nexus-server:8080"
 
+  nexus-web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      nexus-server:
+        condition: service_started
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on:
+      nexus-web:
+        condition: service_started
+      nexus-server:
+        condition: service_started
+    environment:
+      PANEL_DOMAIN: "${PANEL_DOMAIN:-:80}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
   nexus-server:
     build: .
     command: ["/usr/local/bin/nexus-server"]
@@ -54,3 +81,5 @@ services:
 volumes:
   pgdata:
   redisdata:
+  caddy_data:
+  caddy_config:
