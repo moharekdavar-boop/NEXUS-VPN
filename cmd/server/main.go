@@ -268,8 +268,129 @@ func (s *Server) handleCreateUserAndSub(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (s *Server) handlePurchasePlan(w http.ResponseWriter, r *http.Request) {
+	subStr, _ := r.Context().Value("sub").(string)
+	buyerID, err := uuid.Parse(subStr)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid subject"})
+		return
+	}
+
+	var req struct {
+		PlanID         string `json:"plan_id"`
+		Username       string `json:"username"`
+		Password       string `json:"password"`
+		DiscountCode   string `json:"discount_code"`
+		IdempotencyKey string `json:"idempotency_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	planID, err := uuid.Parse(req.PlanID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid plan_id"})
+		return
+	}
+
+	res, err := s.billingSvc.PurchasePlanWithWallet(r.Context(), buyerID, planID, req.Username, req.Password, req.DiscountCode, req.IdempotencyKey)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleGatewayCallback(w http.ResponseWriter, r *http.Request) {
+	gateway := chi.URLParam(r, "gateway")
+	var req struct {
+		ExternalRef string  `json:"external_ref"`
+		OwnerType   string  `json:"owner_type"`
+		OwnerID     string  `json:"owner_id"`
+		Amount      float64 `json:"amount"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid callback payload"})
+		return
+	}
+	oid, err := uuid.Parse(req.OwnerID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid owner_id"})
+		return
+	}
+	newBal, err := s.billingSvc.ProcessPaymentCallback(r.Context(), gateway, req.ExternalRef, req.OwnerType, oid, req.Amount)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "verified", "balance": newBal})
+}
+
+func (s *Server) handleUsageReport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SubscriptionID string `json:"subscription_id"`
+		NodeID         string `json:"node_id"`
+		ProtocolCode   string `json:"protocol_code"`
+		DeltaBytes     int64  `json:"delta_bytes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.DeltaBytes <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid subscription_id and positive delta_bytes required"})
+		return
+	}
+	subID, err := uuid.Parse(req.SubscriptionID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid subscription_id"})
+		return
+	}
+
+	var nodeUUID *uuid.UUID
+	if req.NodeID != "" {
+		if parsed, err := uuid.Parse(req.NodeID); err == nil {
+			nodeUUID = &parsed
+		}
+	}
+
+	var usedBytes int64
+	var limitBytes *int64
+	err = s.db.QueryRow(r.Context(), `
+		UPDATE subscriptions
+		SET traffic_used_bytes = traffic_used_bytes + $1,
+		    download_used_bytes = download_used_bytes + $1
+		WHERE id = $2
+		RETURNING traffic_used_bytes, traffic_limit_bytes
+	`, req.DeltaBytes, subID).Scan(&usedBytes, &limitBytes)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "subscription not found"})
+		return
+	}
+
+	_, _ = s.db.Exec(r.Context(), `
+		INSERT INTO usage_snapshots (subscription_id, node_id, protocol_code, delta_bytes)
+		VALUES ($1, $2, $3, $4)
+	`, subID, nodeUUID, req.ProtocolCode, req.DeltaBytes)
+
+	alertNearLimit := false
+	if limitBytes != nil && *limitBytes > 0 {
+		if usedBytes >= *limitBytes {
+			_, _ = s.db.Exec(r.Context(), `UPDATE subscriptions SET status = 'depleted' WHERE id = $1 AND status = 'active'`, subID)
+		} else if float64(usedBytes)/float64(*limitBytes) >= 0.85 {
+			alertNearLimit = true
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"used_bytes":       usedBytes,
+		"alert_near_limit": alertNearLimit,
+	})
+}
+
 func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	token := chi.URLParam(r, "token")
+	format := r.URL.Query().Get("format")
+	if format == "" {
+		format = "json"
+	}
+
 	var username, status string
 	var clientUUID uuid.UUID
 	var clientPass string
@@ -292,18 +413,40 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		limitVal = *limitBytes
 	}
 	w.Header().Set("Subscription-Userinfo", fmt.Sprintf("upload=0; download=%d; total=%d; expire=%d", usedBytes, limitVal, expiresAt.Unix()))
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 
-	out := map[string]any{
-		"profile":    "NEXUS VPN",
-		"user":       username,
-		"status":     status,
-		"uuid":       clientUUID,
-		"password":   clientPass,
-		"used_bytes": usedBytes,
-		"expires_at": expiresAt,
+	switch format {
+	case "base64":
+		rawLink := fmt.Sprintf("vless://%s@127.0.0.1:443?encryption=none&security=none#%s", clientUUID.String(), username)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString([]byte(rawLink))))
+	case "clash":
+		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+		_, _ = fmt.Fprintf(w, "proxies:\n  - name: \"%s\"\n    type: vless\n    server: 127.0.0.1\n    port: 443\n    uuid: %s\n", username, clientUUID.String())
+	case "singbox":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"outbounds": []map[string]any{
+				{
+					"type":        "vless",
+					"tag":         "nexus-out",
+					"server":      "127.0.0.1",
+					"server_port": 443,
+					"uuid":        clientUUID.String(),
+				},
+			},
+		})
+	default:
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"profile":    "NEXUS VPN",
+			"user":       username,
+			"status":     status,
+			"uuid":       clientUUID,
+			"password":   clientPass,
+			"used_bytes": usedBytes,
+			"expires_at": expiresAt,
+		})
 	}
-	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
@@ -443,9 +586,7 @@ func (s *Server) handleWalletBalance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatsOverview(w http.ResponseWriter, r *http.Request) {
-	var totalUsers, activeSubs, totalNodes int64
-	var totalUsedBytes int64
-
+	var totalUsers, activeSubs, totalNodes, totalUsedBytes int64
 	_ = s.db.QueryRow(r.Context(), `SELECT COUNT(*) FROM users`).Scan(&totalUsers)
 	_ = s.db.QueryRow(r.Context(), `SELECT COUNT(*) FROM subscriptions WHERE status = 'active'`).Scan(&activeSubs)
 	_ = s.db.QueryRow(r.Context(), `SELECT COUNT(*) FROM nodes WHERE is_active = TRUE`).Scan(&totalNodes)
@@ -492,12 +633,16 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	r.Post("/api/v1/auth/login", srv.handleLogin)
+	r.Post("/api/v1/billing/callbacks/{gateway}", srv.handleGatewayCallback)
 	r.Get("/sub/{token}", srv.handleSubscription)
 
 	r.Group(func(pr chi.Router) {
 		pr.Use(srv.authMiddleware)
 		pr.Get("/api/v1/stats/overview", srv.handleStatsOverview)
 		pr.Post("/api/v1/users", srv.handleCreateUserAndSub)
+		pr.Post("/api/v1/subscriptions/purchase", srv.handlePurchasePlan)
+		pr.Post("/api/v1/usage/report", srv.handleUsageReport)
+
 		pr.Get("/api/v1/nodes", srv.handleListNodes)
 		pr.Post("/api/v1/nodes", srv.handleCreateNode)
 		pr.Post("/api/v1/nodes/{id}/sync", srv.handleSyncNode)

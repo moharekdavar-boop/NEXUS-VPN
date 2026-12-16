@@ -20,6 +20,7 @@ var allowedUnits = map[string]bool{
 	"xray.service":               true,
 	"sing-box.service":           true,
 	"wg-quick@wg0.service":         true,
+	"awg-quick@awg0.service":       true,
 	"openvpn@server.service":     true,
 	"strongswan-starter.service": true,
 }
@@ -47,7 +48,9 @@ func getAdapter(engine protocols.EngineType) (protocols.EngineAdapter, error) {
 	case protocols.EngineSingBox:
 		return &protocols.SingBoxAdapter{}, nil
 	case protocols.EngineWG:
-		return &protocols.WireGuardAdapter{InterfaceName: "wg0"}, nil
+		return &protocols.WireGuardAdapter{EngineKind: protocols.EngineWG, InterfaceName: "wg0"}, nil
+	case protocols.EngineAmneziaWG:
+		return &protocols.WireGuardAdapter{EngineKind: protocols.EngineAmneziaWG, InterfaceName: "awg0"}, nil
 	case protocols.EngineOpenVPN:
 		return &protocols.OpenVPNAdapter{}, nil
 	case protocols.EngineIPsec:
@@ -73,12 +76,17 @@ func main() {
 		_, _ = w.Write([]byte(`{"status":"agent-ok"}`))
 	})
 
-	mux.HandleFunc("/api/v1/agent/service", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+	mux.HandleFunc("/api/v1/agent/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Agent-Token")), []byte(token)) != 1 {
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Agent-Token")), []byte(token)) != 1 {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocols.CollectNodeMetrics())
+	})
+
+	mux.HandleFunc("/api/v1/agent/service", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Agent-Token")), []byte(token)) != 1 {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -86,11 +94,7 @@ func main() {
 			Action string `json:"action"`
 			Unit   string `json:"unit"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if err := runSystemctl(r.Context(), req.Action, req.Unit); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || runSystemctl(r.Context(), req.Action, req.Unit) != nil {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":"operation rejected"}`))
 			return
@@ -100,15 +104,10 @@ func main() {
 	})
 
 	mux.HandleFunc("/api/v1/agent/sync", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Agent-Token")), []byte(token)) != 1 {
+		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Agent-Token")), []byte(token)) != 1 {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-
 		var req struct {
 			Engine         protocols.EngineType      `json:"engine"`
 			Clients        []protocols.ClientProfile `json:"clients"`
@@ -118,28 +117,23 @@ func main() {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-
 		adapter, err := getAdapter(req.Engine)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"unsupported engine"}`))
 			return
 		}
-
 		if err := adapter.ApplyConfig(r.Context(), req.Clients); err != nil {
 			log.Printf("sync failed for %s: %v", req.Engine, err)
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"failed to apply config"}`))
 			return
 		}
-
 		if req.RestartService {
-			// در صورت نصب بودن سرویس روی نود، ریستارت کنترل‌شده انجام می‌شود
 			if _, err := exec.LookPath("systemctl"); err == nil {
 				_ = runSystemctl(r.Context(), "restart", adapter.SystemdUnit())
 			}
 		}
-
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"synced":true}`))
 	})

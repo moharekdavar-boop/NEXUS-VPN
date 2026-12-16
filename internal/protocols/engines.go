@@ -13,8 +13,113 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"time"
 )
+
+type EngineType string
+
+const (
+	EngineXray      EngineType = "xray"
+	EngineSingBox   EngineType = "singbox"
+	EngineWG        EngineType = "wireguard"
+	EngineAmneziaWG EngineType = "amneziawg"
+	EngineOpenVPN   EngineType = "openvpn"
+	EngineIPsec     EngineType = "ipsec"
+)
+
+type ClientProfile struct {
+	Username       string    `json:"username"`
+	UUID           string    `json:"uuid"`
+	Password       string    `json:"password"`
+	WGPrivateKey   string    `json:"wg_private_key,omitempty"`
+	WGPublicKey    string    `json:"wg_public_key,omitempty"`
+	WGAssignedIP   string    `json:"wg_assigned_ip,omitempty"`
+	SpeedLimitKbps int64     `json:"speed_limit_kbps"`
+	MaxDevices     int       `json:"max_devices"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	Active         bool      `json:"active"`
+}
+
+type EngineAdapter interface {
+	Engine() EngineType
+	SystemdUnit() string
+	ValidateClients(clients []ClientProfile) error
+	RenderConfig(clients []ClientProfile) ([]byte, error)
+	ApplyConfig(ctx context.Context, clients []ClientProfile) error
+}
+
+type NodeMetrics struct {
+	Hostname   string    `json:"hostname"`
+	GOOS       string    `json:"goos"`
+	NumCPU     int       `json:"num_cpu"`
+	Load1Min   string    `json:"load_1m"`
+	MemTotalMB uint64    `json:"mem_total_mb"`
+	MemFreeMB  uint64    `json:"mem_free_mb"`
+	DiskFreeGB uint64    `json:"disk_free_gb"`
+	Timestamp  time.Time `json:"timestamp"`
+}
+
+func CollectNodeMetrics() NodeMetrics {
+	host, _ := os.Hostname()
+	m := NodeMetrics{
+		Hostname:  host,
+		GOOS:      runtime.GOOS,
+		NumCPU:    runtime.NumCPU(),
+		Timestamp: time.Now().UTC(),
+	}
+	if data, err := os.ReadFile("/proc/loadavg"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) > 0 {
+			m.Load1Min = fields[0]
+		}
+	}
+	if data, err := os.ReadFile("/proc/meminfo"); err == nil {
+		var totalKB, availKB uint64
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "MemTotal:") {
+				_, _ = fmt.Sscanf(line, "MemTotal: %d kB", &totalKB)
+			} else if strings.HasPrefix(line, "MemAvailable:") {
+				_, _ = fmt.Sscanf(line, "MemAvailable: %d kB", &availKB)
+			}
+		}
+		m.MemTotalMB = totalKB / 1024
+		m.MemFreeMB = availKB / 1024
+	}
+	return m
+}
+
+// اعتبارسنجی ترکیب پروتکل، انتقال و لایه امنیتی برای جلوگیری از تنظیمات ناسازگار
+func ValidateTransportSecurity(engine EngineType, protocol, transport, security string) error {
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	trans := strings.ToLower(strings.TrimSpace(transport))
+	sec := strings.ToLower(strings.TrimSpace(security))
+
+	if trans == "" {
+		trans = "tcp"
+	}
+	if sec == "" {
+		sec = "none"
+	}
+
+	if engine == EngineXray {
+		validTrans := map[string]bool{
+			"tcp": true, "ws": true, "grpc": true, "httpupgrade": true, "xhttp": true, "mkcp": true,
+		}
+		if !validTrans[trans] {
+			return fmt.Errorf("unsupported xray transport: %s", trans)
+		}
+		validSec := map[string]bool{"none": true, "tls": true, "reality": true}
+		if !validSec[sec] {
+			return fmt.Errorf("unsupported xray security: %s", sec)
+		}
+		if sec == "reality" && proto != "vless" {
+			return errors.New("reality security in xray is only supported with vless")
+		}
+	}
+	return nil
+}
 
 var validUsernameRegex = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,64}$`)
 
@@ -23,17 +128,13 @@ func validateBaseClients(clients []ClientProfile) error {
 		if !validUsernameRegex.MatchString(c.Username) {
 			return fmt.Errorf("invalid username format: %s", c.Username)
 		}
-		if c.SpeedLimitKbps < 0 {
-			return fmt.Errorf("negative speed limit for user: %s", c.Username)
-		}
-		if c.MaxDevices < 0 {
-			return fmt.Errorf("negative max devices for user: %s", c.Username)
+		if c.SpeedLimitKbps < 0 || c.MaxDevices < 0 {
+			return fmt.Errorf("negative limit for user: %s", c.Username)
 		}
 	}
 	return nil
 }
 
-// نوشتن اتمی فایل برای جلوگیری از نیمه‌کاره ماندن کانفیگ هنگام همگام‌سازی
 func writeAtomicFile(targetPath string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -44,9 +145,7 @@ func writeAtomicFile(targetPath string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	tmpName := tmpFile.Name()
-	defer func() {
-		_ = os.Remove(tmpName)
-	}()
+	defer func() { _ = os.Remove(tmpName) }()
 
 	if _, err := tmpFile.Write(data); err != nil {
 		_ = tmpFile.Close()
@@ -62,36 +161,39 @@ func writeAtomicFile(targetPath string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmpName, targetPath)
 }
 
-// تولید کلید Curve25519 سازگار با WireGuard
-func GenerateWGKeyPair() (privateKeyB64 string, publicKeyB64 string, err error) {
+func GenerateWGKeyPair() (string, string, error) {
 	curve := ecdh.X25519()
 	priv, err := curve.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", "", err
 	}
-	pub := priv.PublicKey()
 	return base64.StdEncoding.EncodeToString(priv.Bytes()),
-		base64.StdEncoding.EncodeToString(pub.Bytes()),
+		base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
 		nil
 }
-
-// --- 1. Xray Adapter (VLESS + Trojan + VMess clients sync) ---
 
 type XrayAdapter struct {
 	ConfigPath string
 	Port       int
-}
-
-type xrayConfig struct {
-	Log       map[string]any `json:"log"`
-	Inbounds  []any          `json:"inbounds"`
-	Outbounds []any          `json:"outbounds"`
+	Transport  string
+	Security   string
 }
 
 func (x *XrayAdapter) Engine() EngineType  { return EngineXray }
 func (x *XrayAdapter) SystemdUnit() string { return "xray.service" }
 
 func (x *XrayAdapter) ValidateClients(clients []ClientProfile) error {
+	trans := x.Transport
+	if trans == "" {
+		trans = "tcp"
+	}
+	sec := x.Security
+	if sec == "" {
+		sec = "none"
+	}
+	if err := ValidateTransportSecurity(EngineXray, "vless", trans, sec); err != nil {
+		return err
+	}
 	if err := validateBaseClients(clients); err != nil {
 		return err
 	}
@@ -108,6 +210,7 @@ func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 		return nil, err
 	}
 	vlessClients := make([]map[string]any, 0)
+	vmessClients := make([]map[string]any, 0)
 	trojanClients := make([]map[string]any, 0)
 
 	for _, c := range clients {
@@ -118,6 +221,10 @@ func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 			"id":    c.UUID,
 			"email": c.Username,
 			"flow":  "xtls-rprx-vision",
+		})
+		vmessClients = append(vmessClients, map[string]any{
+			"id":    c.UUID,
+			"email": c.Username,
 		})
 		if c.Password != "" {
 			trojanClients = append(trojanClients, map[string]any{
@@ -131,10 +238,18 @@ func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 	if port <= 0 {
 		port = 443
 	}
+	trans := x.Transport
+	if trans == "" {
+		trans = "tcp"
+	}
+	sec := x.Security
+	if sec == "" {
+		sec = "none"
+	}
 
-	cfg := xrayConfig{
-		Log: map[string]any{"loglevel": "warning"},
-		Inbounds: []any{
+	cfg := map[string]any{
+		"log": map[string]any{"loglevel": "warning"},
+		"inbounds": []any{
 			map[string]any{
 				"tag":      "nexus-vless-in",
 				"port":     port,
@@ -144,19 +259,24 @@ func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 					"decryption": "none",
 				},
 				"streamSettings": map[string]any{
-					"network": "tcp",
+					"network":  trans,
+					"security": sec,
 				},
 			},
 			map[string]any{
-				"tag":      "nexus-trojan-in",
+				"tag":      "nexus-vmess-in",
 				"port":     port + 1,
+				"protocol": "vmess",
+				"settings": map[string]any{"clients": vmessClients},
+			},
+			map[string]any{
+				"tag":      "nexus-trojan-in",
+				"port":     port + 2,
 				"protocol": "trojan",
-				"settings": map[string]any{
-					"clients": trojanClients,
-				},
+				"settings": map[string]any{"clients": trojanClients},
 			},
 		},
-		Outbounds: []any{
+		"outbounds": []any{
 			map[string]any{"tag": "direct", "protocol": "freedom"},
 			map[string]any{"tag": "block", "protocol": "blackhole"},
 		},
@@ -174,24 +294,26 @@ func (x *XrayAdapter) ApplyConfig(ctx context.Context, clients []ClientProfile) 
 	if target == "" {
 		target = "/etc/xray/config.json"
 	}
+	prev, hadPrev := os.ReadFile(target)
 	if err := writeAtomicFile(target, raw, 0o640); err != nil {
 		return err
 	}
-	// اعتبارسنجی کانفیگ با باینری رسمی xray در صورت وجود
 	if _, err := exec.LookPath("xray"); err == nil {
 		cmd := exec.CommandContext(ctx, "xray", "run", "-test", "-config", target)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("xray config validation failed: %w (%s)", err, string(out))
+			if hadPrev == nil {
+				_ = writeAtomicFile(target, prev, 0o640)
+			}
+			return fmt.Errorf("xray config validation failed (rolled back): %w (%s)", err, string(out))
 		}
 	}
 	return nil
 }
 
-// --- 2. sing-box Adapter (Hysteria2 + VLESS + TUIC) ---
-
 type SingBoxAdapter struct {
 	ConfigPath string
 	Hy2Port    int
+	TUICPort   int
 }
 
 func (s *SingBoxAdapter) Engine() EngineType  { return EngineSingBox }
@@ -214,44 +336,71 @@ func (s *SingBoxAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 		return nil, err
 	}
 	hy2Users := make([]map[string]any, 0)
+	tuicUsers := make([]map[string]any, 0)
+
 	for _, c := range clients {
 		if !c.Active {
 			continue
 		}
-		entry := map[string]any{
+		u := map[string]any{
 			"name":     c.Username,
 			"password": c.Password,
 		}
 		if c.SpeedLimitKbps > 0 {
-			// تبدیل kbps به Mbps برای فیلد Hysteria2 در sing-box
 			mbps := c.SpeedLimitKbps / 1000
 			if mbps < 1 {
 				mbps = 1
 			}
-			entry["up_mbps"] = mbps
-			entry["down_mbps"] = mbps
+			u["up_mbps"] = mbps
+			u["down_mbps"] = mbps
 		}
-		hy2Users = append(hy2Users, entry)
+		hy2Users = append(hy2Users, u)
+		tuicUsers = append(tuicUsers, map[string]any{
+			"name":     c.Username,
+			"uuid":     c.UUID,
+			"password": c.Password,
+		})
 	}
 
-	port := s.Hy2Port
-	if port <= 0 {
-		port = 8443
+	hy2Port := s.Hy2Port
+	if hy2Port <= 0 {
+		hy2Port = 8443
+	}
+	tuicPort := s.TUICPort
+	if tuicPort <= 0 {
+		tuicPort = 8444
 	}
 
 	cfg := map[string]any{
 		"log": map[string]any{"level": "warn"},
+		"dns": map[string]any{
+			"servers": []map[string]any{
+				{"tag": "cloudflare", "address": "1.1.1.1"},
+				{"tag": "local", "address": "223.5.5.5", "detour": "direct"},
+			},
+		},
 		"inbounds": []any{
 			map[string]any{
 				"type":        "hysteria2",
 				"tag":         "nexus-hy2-in",
 				"listen":      "::",
-				"listen_port": port,
+				"listen_port": hy2Port,
 				"users":       hy2Users,
+			},
+			map[string]any{
+				"type":        "tuic",
+				"tag":         "nexus-tuic-in",
+				"listen":      "::",
+				"listen_port": tuicPort,
+				"users":       tuicUsers,
 			},
 		},
 		"outbounds": []any{
 			map[string]any{"type": "direct", "tag": "direct"},
+			map[string]any{"type": "block", "tag": "block"},
+		},
+		"route": map[string]any{
+			"final": "direct",
 		},
 	}
 
@@ -267,32 +416,48 @@ func (s *SingBoxAdapter) ApplyConfig(ctx context.Context, clients []ClientProfil
 	if target == "" {
 		target = "/etc/sing-box/config.json"
 	}
+	prev, hadPrev := os.ReadFile(target)
 	if err := writeAtomicFile(target, raw, 0o640); err != nil {
 		return err
 	}
 	if _, err := exec.LookPath("sing-box"); err == nil {
 		cmd := exec.CommandContext(ctx, "sing-box", "check", "-c", target)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("sing-box config validation failed: %w (%s)", err, string(out))
+			if hadPrev == nil {
+				_ = writeAtomicFile(target, prev, 0o640)
+			}
+			return fmt.Errorf("sing-box config validation failed (rolled back): %w (%s)", err, string(out))
 		}
 	}
 	return nil
 }
 
-// --- 3. WireGuard Adapter (Peer management on wg0) ---
-
 type WireGuardAdapter struct {
-	InterfaceName  string
-	ServerPrivKey  string
-	ListenPort     int
-	SubnetCIDR     string
+	EngineKind    EngineType
+	InterfaceName string
+	ServerPrivKey string
+	ListenPort    int
+	SubnetCIDR    string
 }
 
-func (w *WireGuardAdapter) Engine() EngineType  { return EngineWG }
+func (w *WireGuardAdapter) Engine() EngineType {
+	if w.EngineKind == EngineAmneziaWG {
+		return EngineAmneziaWG
+	}
+	return EngineWG
+}
+
 func (w *WireGuardAdapter) SystemdUnit() string {
 	iface := w.InterfaceName
 	if iface == "" {
-		iface = "wg0"
+		if w.Engine() == EngineAmneziaWG {
+			iface = "awg0"
+		} else {
+			iface = "wg0"
+		}
+	}
+	if w.Engine() == EngineAmneziaWG {
+		return fmt.Sprintf("awg-quick@%s.service", iface)
 	}
 	return fmt.Sprintf("wg-quick@%s.service", iface)
 }
@@ -321,7 +486,11 @@ func (w *WireGuardAdapter) RenderConfig(clients []ClientProfile) ([]byte, error)
 	}
 	port := w.ListenPort
 	if port <= 0 {
-		port = 51820
+		if w.Engine() == EngineAmneziaWG {
+			port = 51821
+		} else {
+			port = 51820
+		}
 	}
 	addr := w.SubnetCIDR
 	if addr == "" {
@@ -335,6 +504,9 @@ func (w *WireGuardAdapter) RenderConfig(clients []ClientProfile) ([]byte, error)
 	if w.ServerPrivKey != "" {
 		b.WriteString(fmt.Sprintf("PrivateKey = %s\n", w.ServerPrivKey))
 	}
+	if w.Engine() == EngineAmneziaWG {
+		b.WriteString("Jc = 4\nJmin = 40\nJmax = 70\nS1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\n")
+	}
 	b.WriteString("\n")
 
 	for _, c := range clients {
@@ -346,7 +518,6 @@ func (w *WireGuardAdapter) RenderConfig(clients []ClientProfile) ([]byte, error)
 		b.WriteString(fmt.Sprintf("PublicKey = %s\n", c.WGPublicKey))
 		b.WriteString(fmt.Sprintf("AllowedIPs = %s\n\n", c.WGAssignedIP))
 	}
-
 	return []byte(b.String()), nil
 }
 
@@ -357,13 +528,18 @@ func (w *WireGuardAdapter) ApplyConfig(_ context.Context, clients []ClientProfil
 	}
 	iface := w.InterfaceName
 	if iface == "" {
-		iface = "wg0"
+		if w.Engine() == EngineAmneziaWG {
+			iface = "awg0"
+		} else {
+			iface = "wg0"
+		}
 	}
-	target := fmt.Sprintf("/etc/wireguard/%s.conf", iface)
-	return writeAtomicFile(target, raw, 0o600)
+	baseDir := "/etc/wireguard"
+	if w.Engine() == EngineAmneziaWG {
+		baseDir = "/etc/amnezia/amneziawg"
+	}
+	return writeAtomicFile(fmt.Sprintf("%s/%s.conf", baseDir, iface), raw, 0o600)
 }
-
-// --- 4. OpenVPN Adapter (Client Connect Dir / CCD) ---
 
 type OpenVPNAdapter struct {
 	CCDDir string
@@ -403,7 +579,6 @@ func (o *OpenVPNAdapter) ApplyConfig(_ context.Context, clients []ClientProfile)
 	for _, c := range clients {
 		ccdFile := filepath.Join(dir, c.Username)
 		if !c.Active {
-			// غیرفعال کردن کاربر با افزودن disable در فایل CCD
 			if err := writeAtomicFile(ccdFile, []byte("disable\n"), 0o640); err != nil {
 				return err
 			}
@@ -417,8 +592,6 @@ func (o *OpenVPNAdapter) ApplyConfig(_ context.Context, clients []ClientProfile)
 	}
 	return nil
 }
-
-// --- 5. IPsec / strongSwan Adapter ---
 
 type IPsecAdapter struct {
 	SecretsPath string
@@ -449,7 +622,6 @@ func (i *IPsecAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 		if !c.Active {
 			continue
 		}
-		// جلوگیری از تزریق خط جدید در رمز عبور
 		cleanPass := strings.Map(func(r rune) rune {
 			if r == '\n' || r == '\r' || r == '"' {
 				return -1
