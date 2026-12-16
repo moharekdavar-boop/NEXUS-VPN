@@ -442,6 +442,23 @@ func (s *Server) handleWalletBalance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"balance": bal, "currency": currency})
 }
 
+func (s *Server) handleStatsOverview(w http.ResponseWriter, r *http.Request) {
+	var totalUsers, activeSubs, totalNodes int64
+	var totalUsedBytes int64
+
+	_ = s.db.QueryRow(r.Context(), `SELECT COUNT(*) FROM users`).Scan(&totalUsers)
+	_ = s.db.QueryRow(r.Context(), `SELECT COUNT(*) FROM subscriptions WHERE status = 'active'`).Scan(&activeSubs)
+	_ = s.db.QueryRow(r.Context(), `SELECT COUNT(*) FROM nodes WHERE is_active = TRUE`).Scan(&totalNodes)
+	_ = s.db.QueryRow(r.Context(), `SELECT COALESCE(SUM(traffic_used_bytes), 0) FROM subscriptions`).Scan(&totalUsedBytes)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total_users":      totalUsers,
+		"active_subs":      activeSubs,
+		"total_nodes":      totalNodes,
+		"total_used_bytes": totalUsedBytes,
+	})
+}
+
 func main() {
 	cfg := loadConfig()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -479,6 +496,7 @@ func main() {
 
 	r.Group(func(pr chi.Router) {
 		pr.Use(srv.authMiddleware)
+		pr.Get("/api/v1/stats/overview", srv.handleStatsOverview)
 		pr.Post("/api/v1/users", srv.handleCreateUserAndSub)
 		pr.Get("/api/v1/nodes", srv.handleListNodes)
 		pr.Post("/api/v1/nodes", srv.handleCreateNode)
