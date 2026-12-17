@@ -21,12 +21,13 @@ import (
 type EngineType string
 
 const (
-	EngineXray      EngineType = "xray"
-	EngineSingBox   EngineType = "singbox"
-	EngineWG        EngineType = "wireguard"
-	EngineAmneziaWG EngineType = "amneziawg"
-	EngineOpenVPN   EngineType = "openvpn"
-	EngineIPsec     EngineType = "ipsec"
+	EngineXray        EngineType = "xray"
+	EngineSingBox     EngineType = "singbox"
+	EngineWG          EngineType = "wireguard"
+	EngineAmneziaWG   EngineType = "amneziawg"
+	EngineOpenVPN     EngineType = "openvpn"
+	EngineIPsec       EngineType = "ipsec"
+	EngineOpenConnect EngineType = "openconnect"
 )
 
 type ClientProfile struct {
@@ -38,6 +39,7 @@ type ClientProfile struct {
 	WGAssignedIP   string    `json:"wg_assigned_ip,omitempty"`
 	SpeedLimitKbps int64     `json:"speed_limit_kbps"`
 	MaxDevices     int       `json:"max_devices"`
+	MaxIPs         int       `json:"max_ips"`
 	ExpiresAt      time.Time `json:"expires_at"`
 	Active         bool      `json:"active"`
 }
@@ -57,7 +59,6 @@ type NodeMetrics struct {
 	Load1Min   string    `json:"load_1m"`
 	MemTotalMB uint64    `json:"mem_total_mb"`
 	MemFreeMB  uint64    `json:"mem_free_mb"`
-	DiskFreeGB uint64    `json:"disk_free_gb"`
 	Timestamp  time.Time `json:"timestamp"`
 }
 
@@ -90,7 +91,6 @@ func CollectNodeMetrics() NodeMetrics {
 	return m
 }
 
-// اعتبارسنجی ترکیب پروتکل، انتقال و لایه امنیتی برای جلوگیری از تنظیمات ناسازگار
 func ValidateTransportSecurity(engine EngineType, protocol, transport, security string) error {
 	proto := strings.ToLower(strings.TrimSpace(protocol))
 	trans := strings.ToLower(strings.TrimSpace(transport))
@@ -103,7 +103,15 @@ func ValidateTransportSecurity(engine EngineType, protocol, transport, security 
 		sec = "none"
 	}
 
-	if engine == EngineXray {
+	switch engine {
+	case EngineXray:
+		validProto := map[string]bool{
+			"vless": true, "vmess": true, "trojan": true, "shadowsocks": true,
+			"dokodemo-door": true, "socks": true, "http": true,
+		}
+		if !validProto[proto] {
+			return fmt.Errorf("unsupported xray protocol: %s", proto)
+		}
 		validTrans := map[string]bool{
 			"tcp": true, "ws": true, "grpc": true, "httpupgrade": true, "xhttp": true, "mkcp": true,
 		}
@@ -115,7 +123,20 @@ func ValidateTransportSecurity(engine EngineType, protocol, transport, security 
 			return fmt.Errorf("unsupported xray security: %s", sec)
 		}
 		if sec == "reality" && proto != "vless" {
-			return errors.New("reality security in xray is only supported with vless")
+			return errors.New("reality security in xray requires vless protocol")
+		}
+		if sec == "reality" && trans == "ws" {
+			return errors.New("reality security in xray is incompatible with websocket")
+		}
+	case EngineSingBox:
+		validProto := map[string]bool{
+			"vless": true, "vmess": true, "trojan": true, "shadowsocks": true,
+			"shadowtls": true, "hysteria": true, "hysteria2": true, "tuic": true,
+			"anytls": true, "naive": true, "mieru": true, "wireguard": true,
+			"socks": true, "http": true,
+		}
+		if !validProto[proto] {
+			return fmt.Errorf("unsupported sing-box protocol: %s", proto)
 		}
 	}
 	return nil
@@ -128,7 +149,7 @@ func validateBaseClients(clients []ClientProfile) error {
 		if !validUsernameRegex.MatchString(c.Username) {
 			return fmt.Errorf("invalid username format: %s", c.Username)
 		}
-		if c.SpeedLimitKbps < 0 || c.MaxDevices < 0 {
+		if c.SpeedLimitKbps < 0 || c.MaxDevices < 0 || c.MaxIPs < 0 {
 			return fmt.Errorf("negative limit for user: %s", c.Username)
 		}
 	}
@@ -173,10 +194,14 @@ func GenerateWGKeyPair() (string, string, error) {
 }
 
 type XrayAdapter struct {
-	ConfigPath string
-	Port       int
-	Transport  string
-	Security   string
+	ConfigPath        string
+	Port              int
+	Transport         string
+	Security          string
+	RealityDest       string
+	RealityServerName string
+	RealityPrivateKey string
+	RealityShortIDs   []string
 }
 
 func (x *XrayAdapter) Engine() EngineType  { return EngineXray }
@@ -193,6 +218,9 @@ func (x *XrayAdapter) ValidateClients(clients []ClientProfile) error {
 	}
 	if err := ValidateTransportSecurity(EngineXray, "vless", trans, sec); err != nil {
 		return err
+	}
+	if sec == "reality" && (strings.TrimSpace(x.RealityPrivateKey) == "" || strings.TrimSpace(x.RealityServerName) == "") {
+		return errors.New("reality requires private_key and server_name")
 	}
 	if err := validateBaseClients(clients); err != nil {
 		return err
@@ -212,6 +240,7 @@ func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 	vlessClients := make([]map[string]any, 0)
 	vmessClients := make([]map[string]any, 0)
 	trojanClients := make([]map[string]any, 0)
+	ssClients := make([]map[string]any, 0)
 
 	for _, c := range clients {
 		if !c.Active {
@@ -231,6 +260,11 @@ func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 				"password": c.Password,
 				"email":    c.Username,
 			})
+			ssClients = append(ssClients, map[string]any{
+				"password": c.Password,
+				"email":    c.Username,
+				"method":   "2022-blake3-aes-128-gcm",
+			})
 		}
 	}
 
@@ -247,8 +281,40 @@ func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 		sec = "none"
 	}
 
+	streamSettings := map[string]any{
+		"network":  trans,
+		"security": sec,
+	}
+	if sec == "reality" {
+		dest := x.RealityDest
+		if dest == "" {
+			dest = x.RealityServerName + ":443"
+		}
+		shortIDs := x.RealityShortIDs
+		if len(shortIDs) == 0 {
+			shortIDs = []string{"01234567"}
+		}
+		streamSettings["realitySettings"] = map[string]any{
+			"show":        false,
+			"dest":        dest,
+			"xver":        0,
+			"serverNames": []string{x.RealityServerName},
+			"privateKey":  x.RealityPrivateKey,
+			"shortIds":    shortIDs,
+		}
+	}
+
 	cfg := map[string]any{
 		"log": map[string]any{"loglevel": "warning"},
+		"stats": map[string]any{},
+		"policy": map[string]any{
+			"levels": map[string]any{
+				"0": map[string]any{
+					"statsUserUplink":   true,
+					"statsUserDownlink": true,
+				},
+			},
+		},
 		"inbounds": []any{
 			map[string]any{
 				"tag":      "nexus-vless-in",
@@ -258,10 +324,7 @@ func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 					"clients":    vlessClients,
 					"decryption": "none",
 				},
-				"streamSettings": map[string]any{
-					"network":  trans,
-					"security": sec,
-				},
+				"streamSettings": streamSettings,
 			},
 			map[string]any{
 				"tag":      "nexus-vmess-in",
@@ -274,6 +337,16 @@ func (x *XrayAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 				"port":     port + 2,
 				"protocol": "trojan",
 				"settings": map[string]any{"clients": trojanClients},
+			},
+			map[string]any{
+				"tag":      "nexus-ss2022-in",
+				"port":     port + 3,
+				"protocol": "shadowsocks",
+				"settings": map[string]any{
+					"method":   "2022-blake3-aes-128-gcm",
+					"password": "nexus-server-ss2022-key",
+					"network":  "tcp,udp",
+				},
 			},
 		},
 		"outbounds": []any{
@@ -314,6 +387,7 @@ type SingBoxAdapter struct {
 	ConfigPath string
 	Hy2Port    int
 	TUICPort   int
+	AnyTLSPort int
 }
 
 func (s *SingBoxAdapter) Engine() EngineType  { return EngineSingBox }
@@ -337,6 +411,7 @@ func (s *SingBoxAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 	}
 	hy2Users := make([]map[string]any, 0)
 	tuicUsers := make([]map[string]any, 0)
+	anyTLSUsers := make([]map[string]any, 0)
 
 	for _, c := range clients {
 		if !c.Active {
@@ -360,6 +435,10 @@ func (s *SingBoxAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 			"uuid":     c.UUID,
 			"password": c.Password,
 		})
+		anyTLSUsers = append(anyTLSUsers, map[string]any{
+			"name":     c.Username,
+			"password": c.Password,
+		})
 	}
 
 	hy2Port := s.Hy2Port
@@ -370,6 +449,10 @@ func (s *SingBoxAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 	if tuicPort <= 0 {
 		tuicPort = 8444
 	}
+	anyTLSPort := s.AnyTLSPort
+	if anyTLSPort <= 0 {
+		anyTLSPort = 8445
+	}
 
 	cfg := map[string]any{
 		"log": map[string]any{"level": "warn"},
@@ -378,6 +461,7 @@ func (s *SingBoxAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 				{"tag": "cloudflare", "address": "1.1.1.1"},
 				{"tag": "local", "address": "223.5.5.5", "detour": "direct"},
 			},
+			"final": "cloudflare",
 		},
 		"inbounds": []any{
 			map[string]any{
@@ -394,12 +478,22 @@ func (s *SingBoxAdapter) RenderConfig(clients []ClientProfile) ([]byte, error) {
 				"listen_port": tuicPort,
 				"users":       tuicUsers,
 			},
+			map[string]any{
+				"type":        "anytls",
+				"tag":         "nexus-anytls-in",
+				"listen":      "::",
+				"listen_port": anyTLSPort,
+				"users":       anyTLSUsers,
+			},
 		},
 		"outbounds": []any{
 			map[string]any{"type": "direct", "tag": "direct"},
 			map[string]any{"type": "block", "tag": "block"},
 		},
 		"route": map[string]any{
+			"rules": []map[string]any{
+				{"protocol": "bittorrent", "outbound": "block"},
+			},
 			"final": "direct",
 		},
 	}

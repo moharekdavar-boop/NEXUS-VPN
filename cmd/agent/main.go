@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"nexus-vpn/internal/protocols"
+	"nexus-vpn/internal/security"
 )
 
 var allowedUnits = map[string]bool{
@@ -68,6 +69,15 @@ func main() {
 	token := os.Getenv("AGENT_SHARED_TOKEN")
 	if len(token) < 24 {
 		log.Fatal("AGENT_SHARED_TOKEN must be at least 24 characters")
+	}
+
+	tlsCfg, err := security.BuildMTLSServerConfig(
+		os.Getenv("TLS_CERT_FILE"),
+		os.Getenv("TLS_KEY_FILE"),
+		os.Getenv("TLS_CA_FILE"),
+	)
+	if err != nil {
+		log.Fatalf("mTLS configuration error: %v", err)
 	}
 
 	mux := http.NewServeMux()
@@ -141,11 +151,22 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	srv := &http.Server{Addr: ":" + port, Handler: mux}
+	srv := &http.Server{
+		Addr:      ":" + port,
+		Handler:   mux,
+		TLSConfig: tlsCfg,
+	}
 	go func() {
-		log.Printf("NEXUS agent listening on :%s", port)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("agent error: %v", err)
+		if tlsCfg != nil {
+			log.Printf("NEXUS agent listening with mTLS on :%s", port)
+			if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("agent tls error: %v", err)
+			}
+		} else {
+			log.Printf("NEXUS agent listening on :%s", port)
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("agent error: %v", err)
+			}
 		}
 	}()
 
